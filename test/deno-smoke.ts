@@ -136,8 +136,8 @@ async function main(): Promise<void> {
         },
       }),
     });
-    assert.equal(res.status, 200);
     const body = await res.text();
+    assert.equal(res.status, 200, `expected 200 from Streamable HTTP, got ${res.status}: ${body}`);
     assert.match(body, /"oci-mcp-server"/);
   } finally {
     await running.close();

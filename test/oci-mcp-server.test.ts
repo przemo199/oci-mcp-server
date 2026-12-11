@@ -514,6 +514,17 @@ describe("oci-mcp-server (runtime-agnostic)", () => {
         assert.match(unauthRes.headers.get("www-authenticate") ?? "", /^Bearer /);
       }
 
+      const badJsonRes = await fetch(running.endpointUrl, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${token}`,
+          "content-type": "application/json",
+          accept: "application/json, text/event-stream",
+        },
+        body: "{not-valid-json",
+      });
+      assert.equal(badJsonRes.status, 400);
+
       const authRes = await fetch(running.endpointUrl, {
         method: "POST",
         headers: {

@@ -34,6 +34,74 @@ export interface RunningHttpServer {
 }
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
+const MAX_REQUEST_BODY_BYTES = 4 * 1024 * 1024; // 4 MiB
+
+function isJsonContentType(header: string | undefined): boolean {
+  if (!header) return false;
+  return /^application\/json(?:\s*;|$)/i.test(header.trim());
+}
+
+function readJsonBody(
+  req: IncomingMessage,
+  maxBytes: number,
+): Promise<
+  | { ok: true; value: unknown }
+  | { ok: false; statusCode: number; code: number; message: string }
+> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let settled = false;
+
+    const finish = (
+      result:
+        | { ok: true; value: unknown }
+        | { ok: false; statusCode: number; code: number; message: string },
+    ) => {
+      if (settled) return;
+      settled = true;
+      resolve(result);
+    };
+
+    req.on("data", (chunk: Buffer | Uint8Array | string) => {
+      if (settled) return;
+      const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : Buffer.from(chunk);
+      total += buf.length;
+      if (total > maxBytes) {
+        req.resume();
+        finish({
+          ok: false,
+          statusCode: 413,
+          code: -32000,
+          message: `Payload Too Large: Request body exceeds ${maxBytes} bytes`,
+        });
+        return;
+      }
+      chunks.push(buf);
+    });
+
+    req.on("end", () => {
+      if (settled) return;
+      const raw = Buffer.concat(chunks).toString("utf8");
+      try {
+        finish({ ok: true, value: JSON.parse(raw) });
+      } catch {
+        finish({
+          ok: false,
+          statusCode: 400,
+          code: -32700,
+          message: "Parse error: Invalid JSON",
+        });
+      }
+    });
+
+    req.on("error", (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    });
+  });
+}
 
 export function isLoopbackHost(host: string): boolean {
   return LOOPBACK_HOSTS.has(host.trim().toLowerCase());
@@ -155,6 +223,20 @@ export async function startStreamableHttpServer(
         return;
       }
 
+      let parsedBody: unknown;
+      if (req.method === "POST" && isJsonContentType(req.headers["content-type"])) {
+        const bodyResult = await readJsonBody(req, MAX_REQUEST_BODY_BYTES);
+        if (!bodyResult.ok) {
+          sendJson(res, bodyResult.statusCode, {
+            jsonrpc: "2.0",
+            error: { code: bodyResult.code, message: bodyResult.message },
+            id: null,
+          });
+          return;
+        }
+        parsedBody = bodyResult.value;
+      }
+
       const mcpServer = options.createServer();
       const transport = new StreamableHTTPServerTransport({
         sessionIdGenerator: undefined,
@@ -166,7 +248,7 @@ export async function startStreamableHttpServer(
       });
 
       await mcpServer.connect(transport);
-      await transport.handleRequest(req, res);
+      await transport.handleRequest(req, res, parsedBody);
     } catch (err) {
       if (!res.headersSent) {
         sendJson(res, 500, {
