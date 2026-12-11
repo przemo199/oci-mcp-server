@@ -187,7 +187,7 @@ Filter loaded toolsets with `OCI_MCP_TOOLSETS` or `--toolsets` (default: `all`).
 
 ## Security Model
 
-- **Built-in agent instructions:** Advertises concise MCP `instructions` during `initialize` so clients automatically know the recommended tool workflow and safety boundaries (overridable via `createOciMcpServer({ instructions })`).
+- **Built-in agent instructions:** Advertises toolset-aware MCP `instructions` during `initialize` listing every active toolset's capabilities, resources, prompts, recommended workflows, and safety boundaries (via `buildServerInstructions()` / `DEFAULT_SERVER_INSTRUCTIONS`, overridable via `createOciMcpServer({ instructions })`).
 - **Read-only by default:** `OCI_MCP_ALLOW_MUTATIONS` defaults to `false`.
 - **No destructive deletion:** `TERMINATE` / `DELETE` actions are permanently omitted across compute, storage, and databases.
 - **No plaintext Vault secret reads:** `oci-secrets` is never installed as a dependency.

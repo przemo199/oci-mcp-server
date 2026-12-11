@@ -296,6 +296,15 @@ describe("oci-mcp-server (runtime-agnostic)", () => {
     const initResp = messages.find((m) => m.id === 1);
     assert.equal(initResp?.result?.serverInfo?.name, "oci-mcp-server");
     assert.equal(initResp?.result?.instructions, mod.DEFAULT_SERVER_INSTRUCTIONS);
+    for (const toolset of mod.ALL_TOOLSETS) {
+      assert.match(
+        initResp?.result?.instructions ?? "",
+        new RegExp(`- \`${toolset}\`:`),
+        `DEFAULT_SERVER_INSTRUCTIONS must describe toolset "${toolset}"`,
+      );
+    }
+    assert.match(initResp?.result?.instructions ?? "", /`audit-always-free`/);
+    assert.match(initResp?.result?.instructions ?? "", /`oci:\/\/instances`/);
 
     const toolNames = (messages.find((m) => m.id === 2)?.result?.tools ?? []).map((t) => t.name);
     assert.equal(toolNames.length, 31, `expected 31 tools, got ${toolNames.length}: ${toolNames.join(", ")}`);
@@ -380,6 +389,15 @@ describe("oci-mcp-server (runtime-agnostic)", () => {
       .split(/\r?\n/)
       .filter((line) => line.trim().startsWith("{"))
       .map((line) => JSON.parse(line) as JsonRpcMessage);
+    const initResp = messages.find((m) => m.id === 1);
+    const instructions = initResp?.result?.instructions ?? "";
+    assert.match(instructions, /active toolsets: core, cost/);
+    assert.match(instructions, /- `core`:/);
+    assert.match(instructions, /- `cost`:/);
+    assert.doesNotMatch(instructions, /- `cloud`:/);
+    assert.doesNotMatch(instructions, /- `monitoring`:/);
+    assert.match(instructions, /strictly read-only/);
+
     const toolNames = (messages.find((m) => m.id === 2)?.result?.tools ?? []).map((t) => t.name);
     assert.deepEqual(toolNames.sort(), [
       "oci_always_free_audit",
@@ -609,6 +627,7 @@ describe("oci-mcp-server (runtime-agnostic)", () => {
       "tsconfig.json",
       "tsconfig.test.json",
       "README.md",
+      "AGENTS.md",
       "LICENSE",
       "SECURITY.md",
       "CHANGELOG.md",
