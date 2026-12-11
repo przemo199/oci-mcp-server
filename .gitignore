@@ -1,0 +1,25 @@
+# Dependencies & build output
+node_modules/
+dist/
+*.tgz
+
+# Secrets & local config
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.age
+*.secret
+oci_config*
+*credentials*
+
+# Logs, IDE & OS clutter
+*.log
+npm-debug.log*
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
