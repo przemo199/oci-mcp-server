@@ -34,6 +34,7 @@ interface OciInstanceMetadata {
 }
 
 const IMDS_URL = "http://169.254.169.254/opc/v2/instance/";
+const VALID_AUTH_MODES = new Set(["", "auto", "envapikey", "configfile", "instanceprincipal"]);
 
 function normalizePem(raw: string): string {
   const trimmed = raw.trim();
@@ -98,6 +99,8 @@ export function parseDotEnv(content: string): Record<string, string> {
 /**
  * Optionally decrypts a SOPS-encrypted dotenv file purely in memory via `sops --decrypt`.
  * Uses `node:child_process` (`execFileSync`) so it works identically on Node.js, Bun, and Deno.
+ * Fails loudly when an explicit SOPS path is configured (`options.sopsEnvFile` or `OCI_SOPS_ENV_FILE`),
+ * while implicit `./config/oci.enc.env` auto-discovery degrades gracefully.
  */
 function tryMergeSopsDotEnv(
   rawEnv: Record<string, string | undefined>,
@@ -111,13 +114,17 @@ function tryMergeSopsDotEnv(
     return rawEnv;
   }
 
-  const candidatePath =
-    explicitPath?.trim() ||
-    rawEnv.OCI_SOPS_ENV_FILE?.trim() ||
-    path.resolve(process.cwd(), "config", "oci.enc.env");
+  const configuredPath = explicitPath?.trim() || rawEnv.OCI_SOPS_ENV_FILE?.trim();
+  const isExplicit = Boolean(configuredPath);
+  const candidatePath = configuredPath || path.resolve(process.cwd(), "config", "oci.enc.env");
 
   const resolvedPath = expandHomePath(candidatePath);
   if (!safeFileExists(resolvedPath)) {
+    if (isExplicit) {
+      throw new Error(
+        `Configured OCI_SOPS_ENV_FILE not found at "${resolvedPath}". Check the path or unset OCI_SOPS_ENV_FILE.`,
+      );
+    }
     return rawEnv;
   }
 
@@ -148,7 +155,11 @@ function tryMergeSopsDotEnv(
       }
     }
     return merged;
-  } catch {
+  } catch (err) {
+    if (isExplicit) {
+      const detail = err instanceof Error ? err.message : String(err);
+      throw new Error(`Failed to decrypt OCI_SOPS_ENV_FILE ("${resolvedPath}") via sops: ${detail}`);
+    }
     // Fall through to ~/.oci/config or InstancePrincipal if `sops` or age key is unavailable
     return rawEnv;
   }
@@ -193,34 +204,30 @@ function resolveImdsMetadata(
   };
 }
 
-export async function createOciRuntimeContext(
-  rawEnv: Record<string, string | undefined> = process.env,
-  options: OciAuthOptions = {},
+async function buildInstancePrincipalContext(
+  env: Record<string, string | undefined>,
+  imds: OciInstanceMetadata | null,
 ): Promise<OciRuntimeContext> {
-  const requestedMode = rawEnv.OCI_AUTH_MODE?.trim().toLowerCase();
-
-  // 1. Explicit InstancePrincipal (standard inside OCI VMs — never touches SOPS or local config)
-  if (requestedMode === "instanceprincipal") {
-    const allowMutations = parseBoolEnv(rawEnv.OCI_MCP_ALLOW_MUTATIONS);
-    const provider = await new common.InstancePrincipalsAuthenticationDetailsProviderBuilder().build();
-    const imds = await tryReadOciImds();
-    const resolved = resolveImdsMetadata(rawEnv, imds);
-    return {
-      provider,
-      authMode: "InstancePrincipal",
-      regionId: resolved.regionId,
-      tenancyId: rawEnv.OCI_TENANCY_OCID?.trim() || undefined,
-      defaultCompartmentId: resolved.defaultCompartmentId,
-      namespace: resolved.namespace,
-      allowMutations,
-    };
-  }
-
-  // Merge optional in-memory SOPS dotenv when configured/present locally
-  const env = tryMergeSopsDotEnv(rawEnv, options.sopsEnvFile);
   const allowMutations = parseBoolEnv(env.OCI_MCP_ALLOW_MUTATIONS);
+  const builder = new common.InstancePrincipalsAuthenticationDetailsProviderBuilder();
+  const provider = await builder.build();
+  const resolved = resolveImdsMetadata(env, imds);
+  const tenancyId = env.OCI_TENANCY_OCID?.trim() || builder.tenancyId?.trim() || undefined;
+  return {
+    provider,
+    authMode: "InstancePrincipal",
+    regionId: resolved.regionId || provider.getRegion()?.regionId,
+    tenancyId,
+    defaultCompartmentId: resolved.defaultCompartmentId || tenancyId,
+    namespace: resolved.namespace,
+    allowMutations,
+  };
+}
 
-  // 2. Environment-based API Key
+function tryBuildEnvApiKeyContext(
+  env: Record<string, string | undefined>,
+  required: boolean,
+): OciRuntimeContext | null {
   const tenancy = env.OCI_TENANCY_OCID?.trim();
   const user = env.OCI_USER_OCID?.trim();
   const fingerprint = env.OCI_FINGERPRINT?.trim();
@@ -228,66 +235,112 @@ export async function createOciRuntimeContext(
   const keyPath = env.OCI_PRIVATE_KEY_PATH?.trim();
   const inlineKey = env.OCI_PRIVATE_KEY?.trim();
 
-  if (tenancy && user && fingerprint && regionId && (inlineKey || keyPath)) {
-    const privateKeyPem = inlineKey
-      ? normalizePem(inlineKey)
-      : fs.readFileSync(expandHomePath(keyPath!), "utf8");
-    const region = common.Region.fromRegionId(regionId);
-    const provider = new common.SimpleAuthenticationDetailsProvider(
-      tenancy,
-      user,
-      fingerprint,
-      privateKeyPem,
-      env.OCI_PRIVATE_KEY_PASS_PHRASE?.trim() || null,
-      region,
-    );
-    return {
-      provider,
-      authMode: "EnvApiKey",
-      regionId,
-      tenancyId: tenancy,
-      defaultCompartmentId: env.OCI_COMPARTMENT_OCID?.trim() || tenancy,
-      namespace: env.OCI_NAMESPACE?.trim() || undefined,
-      allowMutations,
-    };
+  if (!tenancy || !user || !fingerprint || !regionId || (!inlineKey && !keyPath)) {
+    if (required) {
+      throw new Error(
+        "OCI_AUTH_MODE=EnvApiKey requires OCI_TENANCY_OCID, OCI_USER_OCID, OCI_FINGERPRINT, OCI_REGION, and OCI_PRIVATE_KEY_PATH (or OCI_PRIVATE_KEY).",
+      );
+    }
+    return null;
   }
 
-  // 3. Standard ~/.oci/config file
+  const privateKeyPem = inlineKey
+    ? normalizePem(inlineKey)
+    : fs.readFileSync(expandHomePath(keyPath!), "utf8");
+  const region = common.Region.fromRegionId(regionId);
+  const provider = new common.SimpleAuthenticationDetailsProvider(
+    tenancy,
+    user,
+    fingerprint,
+    privateKeyPem,
+    env.OCI_PRIVATE_KEY_PASS_PHRASE?.trim() || null,
+    region,
+  );
+  return {
+    provider,
+    authMode: "EnvApiKey",
+    regionId,
+    tenancyId: tenancy,
+    defaultCompartmentId: env.OCI_COMPARTMENT_OCID?.trim() || tenancy,
+    namespace: env.OCI_NAMESPACE?.trim() || undefined,
+    allowMutations: parseBoolEnv(env.OCI_MCP_ALLOW_MUTATIONS),
+  };
+}
+
+function tryBuildConfigFileContext(
+  env: Record<string, string | undefined>,
+  required: boolean,
+): OciRuntimeContext | null {
   const configFilePath = env.OCI_CONFIG_FILE?.trim()
     ? expandHomePath(env.OCI_CONFIG_FILE.trim())
     : path.join(os.homedir(), ".oci", "config");
   const configProfile = env.OCI_CONFIG_PROFILE?.trim() || "DEFAULT";
-  if (safeFileExists(configFilePath)) {
-    const provider = new common.ConfigFileAuthenticationDetailsProvider(
-      configFilePath,
-      configProfile,
-    );
-    const resolvedRegion = regionId || provider.getRegion()?.regionId;
-    return {
-      provider,
-      authMode: "ConfigFile",
-      regionId: resolvedRegion,
-      tenancyId: tenancy || provider.getTenantId(),
-      defaultCompartmentId: env.OCI_COMPARTMENT_OCID?.trim() || provider.getTenantId(),
-      namespace: env.OCI_NAMESPACE?.trim() || undefined,
-      allowMutations,
-    };
+  if (!safeFileExists(configFilePath)) {
+    if (required) {
+      throw new Error(
+        `OCI_AUTH_MODE=ConfigFile requested, but OCI config file was not found at "${configFilePath}".`,
+      );
+    }
+    return null;
   }
 
-  // 4. Auto-fallback to InstancePrincipal when running inside an OCI VM
+  const provider = new common.ConfigFileAuthenticationDetailsProvider(
+    configFilePath,
+    configProfile,
+  );
+  const tenancy = env.OCI_TENANCY_OCID?.trim() || provider.getTenantId();
+  const resolvedRegion = env.OCI_REGION?.trim() || provider.getRegion()?.regionId;
+  return {
+    provider,
+    authMode: "ConfigFile",
+    regionId: resolvedRegion,
+    tenancyId: tenancy,
+    defaultCompartmentId: env.OCI_COMPARTMENT_OCID?.trim() || tenancy,
+    namespace: env.OCI_NAMESPACE?.trim() || undefined,
+    allowMutations: parseBoolEnv(env.OCI_MCP_ALLOW_MUTATIONS),
+  };
+}
+
+export async function createOciRuntimeContext(
+  rawEnv: Record<string, string | undefined> = process.env,
+  options: OciAuthOptions = {},
+): Promise<OciRuntimeContext> {
+  const requestedMode = (rawEnv.OCI_AUTH_MODE ?? "").trim().toLowerCase();
+  if (!VALID_AUTH_MODES.has(requestedMode)) {
+    throw new Error(
+      `Invalid OCI_AUTH_MODE "${rawEnv.OCI_AUTH_MODE}". Valid values: EnvApiKey, ConfigFile, InstancePrincipal, or auto.`,
+    );
+  }
+
+  // 1. Explicit mode selection
+  if (requestedMode === "instanceprincipal") {
+    const imds = await tryReadOciImds();
+    return buildInstancePrincipalContext(rawEnv, imds);
+  }
+
+  if (requestedMode === "configfile") {
+    return tryBuildConfigFileContext(rawEnv, true)!;
+  }
+
+  // Merge optional in-memory SOPS dotenv when configured/present locally
+  const env = tryMergeSopsDotEnv(rawEnv, options.sopsEnvFile);
+
+  if (requestedMode === "envapikey") {
+    return tryBuildEnvApiKeyContext(env, true)!;
+  }
+
+  // 2. Auto-detect: Environment-based API Key
+  const envCtx = tryBuildEnvApiKeyContext(env, false);
+  if (envCtx) return envCtx;
+
+  // 3. Auto-detect: Standard ~/.oci/config file
+  const cfgCtx = tryBuildConfigFileContext(env, false);
+  if (cfgCtx) return cfgCtx;
+
+  // 4. Auto-detect: InstancePrincipal when running inside an OCI VM
   const imds = await tryReadOciImds();
   if (imds) {
-    const provider = await new common.InstancePrincipalsAuthenticationDetailsProviderBuilder().build();
-    const resolved = resolveImdsMetadata(env, imds);
-    return {
-      provider,
-      authMode: "InstancePrincipal",
-      regionId: resolved.regionId,
-      tenancyId: tenancy || undefined,
-      defaultCompartmentId: resolved.defaultCompartmentId,
-      namespace: resolved.namespace,
-      allowMutations,
-    };
+    return buildInstancePrincipalContext(env, imds);
   }
 
   throw new Error(

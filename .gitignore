@@ -1,25 +1,66 @@
-# Dependencies & build output
-node_modules/
-dist/
-*.tgz
+# =============================================================================
+# Allowlist-first .gitignore
+# Everything is ignored by default unless explicitly part of this package.
+# =============================================================================
+*
 
-# Secrets & local config
-.env
-.env.*
-!.env.example
-*.pem
-*.key
-*.p12
-*.pfx
-*.age
-*.secret
-oci_config*
-*credentials*
+# Root files
+!.gitignore
+!.gitattributes
+!package.json
+!package-lock.json
+!tsconfig.json
+!tsconfig.test.json
+!README.md
+!LICENSE
+!SECURITY.md
+!CHANGELOG.md
 
-# Logs, IDE & OS clutter
-*.log
-npm-debug.log*
-.idea/
-.vscode/
-.DS_Store
-Thumbs.db
+# Tracked directories
+!.github/
+!.github/**
+!src/
+!src/**
+!test/
+!test/**
+
+# =============================================================================
+# Explicit hard denylist (never commit secrets, keys, IDE files, or artifacts)
+# =============================================================================
+**/.env
+**/.env.*
+!**/.env.example
+**/.secrets/
+**/.secrets/**
+**/secrets/
+**/secrets/**
+**/*.pem
+**/*.key
+**/*.p12
+**/*.pfx
+**/*.jks
+**/*.age
+**/*.secret
+**/*.secrets.*
+**/id_rsa*
+**/id_ed25519*
+**/oci_config*
+**/*credentials*
+
+# Dependencies, build artifacts, tarballs, and OS/IDE clutter
+**/node_modules/
+**/node_modules/**
+**/dist/
+**/dist/**
+**/.test-dist/
+**/.test-dist/**
+**/build/
+**/build/**
+**/.idea/
+**/.idea/**
+**/.vscode/
+**/.vscode/**
+**/*.tgz
+**/*.log
+**/.DS_Store
+**/Thumbs.db

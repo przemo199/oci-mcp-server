@@ -1,4 +1,4 @@
-name: CI — Build & Multi-Runtime Tests (Node, Bun, Deno)
+name: CI — Build & Multi-Runtime Cross-Platform Tests
 
 on:
   pull_request:
@@ -10,12 +10,13 @@ permissions:
 
 jobs:
   node:
-    name: Node.js ${{ matrix.node-version }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
+    name: Node.js ${{ matrix.node-version }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
         node-version: ["20", "22", "24"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -37,13 +38,18 @@ jobs:
         run: npm test
 
       - name: Verify npm tarball contents
-        if: matrix.node-version == '24'
+        if: matrix.os == 'ubuntu-latest' && matrix.node-version == '24'
         run: npm pack --dry-run
 
   bun:
-    name: Bun
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
+    name: Bun ${{ matrix.bun-version }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        bun-version: ["1.2", "latest"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -51,7 +57,7 @@ jobs:
 
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
-          bun-version: latest
+          bun-version: ${{ matrix.bun-version }}
 
       - name: Install dependencies
         run: bun install
@@ -66,9 +72,14 @@ jobs:
         run: bun run src/cli.ts --version
 
   deno:
-    name: Deno
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
+    name: Deno ${{ matrix.deno-version }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        deno-version: ["v2.2.x", "v2.x"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -81,19 +92,13 @@ jobs:
 
       - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
         with:
-          deno-version: v2.x
+          deno-version: ${{ matrix.deno-version }}
 
-      - name: Install & build
-        run: |
-          npm ci
-          npm run build
+      - name: Install dependencies
+        run: npm ci
 
-      - name: Verify CLI & MCP stdio handshake under Deno
-        run: |
-          deno run --node-modules-dir=manual --allow-read --allow-env --allow-sys=homedir,osRelease dist/cli.js --version
-          printf '%s\n%s\n%s\n' \
-            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"deno-ci","version":"1.0.0"}}}' \
-            '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
-            '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' \
-            | deno run --node-modules-dir=manual --allow-read --allow-env --allow-net --allow-sys=homedir,osRelease dist/cli.js \
-            | grep -q '"oci_whoami"'
+      - name: Build
+        run: npm run build
+
+      - name: Run cross-platform Deno smoke suite (CLI, stdio, Streamable HTTP)
+        run: deno run --node-modules-dir=manual --allow-read --allow-env --allow-net --allow-sys=homedir,osRelease --allow-run test/deno-smoke.ts

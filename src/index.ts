@@ -1,9 +1,19 @@
 import fs from "node:fs";
-import process from "node:process";
 import { fileURLToPath } from "node:url";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { registerOciTools, type RegisterOciToolsOptions } from "./tools.js";
+import {
+  isLoopbackHost,
+  startStreamableHttpServer,
+  type RunningHttpServer,
+} from "./http.js";
+import { registerOciPrompts } from "./prompts.js";
+import { registerOciResources } from "./resources.js";
+import {
+  createMemoizedContextAccessor,
+  registerOciTools,
+  type RegisterOciToolsOptions,
+} from "./tools.js";
 
 export {
   configureClientRegion,
@@ -14,19 +24,67 @@ export {
   type OciAuthOptions,
   type OciRuntimeContext,
 } from "./auth.js";
+export { mapWithConcurrency } from "./clients.js";
+export { redactInstanceMetadata } from "./tools/compute.js";
+export {
+  evaluateAlwaysFreeAudit,
+  type AlwaysFreeAuditEvaluation,
+  type AlwaysFreeAuditInput,
+} from "./tools/cost.js";
+export { summarizeMetricPoints } from "./tools/monitoring.js";
 export {
   assertMutationAllowed,
+  MAX_PAR_TTL_MINUTES,
   registerOciTools,
+  SAFE_ADB_ACTIONS,
   SAFE_INSTANCE_ACTIONS,
   type RegisterOciToolsOptions,
+  type SafeAdbAction,
   type SafeInstanceAction,
 } from "./tools.js";
+export { ALL_TOOLSETS, resolveEnabledToolsets, type OciToolset } from "./toolsets.js";
+export { registerOciPrompts } from "./prompts.js";
+export { registerOciResources } from "./resources.js";
+export { isLoopbackHost, type RunningHttpServer } from "./http.js";
+
+export const DEFAULT_SERVER_INSTRUCTIONS = [
+  "Oracle Cloud Infrastructure (OCI) inspection, Always Free auditing, and guarded power-control MCP server.",
+  "",
+  "Recommended usage:",
+  "- Call `oci_whoami` (or read `oci://context`) first to verify active auth mode, region, default compartment OCID, enabled toolsets, and whether mutations are enabled.",
+  "- Use `oci_list_compartments`, `oci_list_regions`, and `oci_search_resources` to discover resources across compartments before drilling into specific OCIDs.",
+  "- Call `oci_list_instances` before `oci_get_instance_details`, `oci_get_instance_metrics`, `oci_get_console_history`, or `oci_instance_action`.",
+  "- Use `oci_always_free_audit`, `oci_get_usage_cost`, `oci_list_volumes`, `oci_check_limits`, and `oci_check_a1_capacity` for Always Free compliance, billing, and Ampere A1 sizing.",
+  "- Pass optional `compartmentId`, `region`, `limit`, and `page` arguments when inspecting other compartments or large result sets.",
+  "",
+  "Safety rules:",
+  "- Read-only by default (`OCI_MCP_ALLOW_MUTATIONS=false`). Always obtain explicit user confirmation before calling `oci_instance_action`, `oci_autonomous_database_action`, `oci_create_volume_backup`, `oci_create_par`, or `oci_get_console_history(capture=true)` (each requires `OCI_MCP_ALLOW_MUTATIONS=true` and `confirm: true`).",
+  "- Instance/database termination and infrastructure provisioning/deletion are intentionally unsupported; recommend IaC (Pulumi/Terraform) or OCI Console instead.",
+  "- `oci_list_vault_secrets` returns metadata only (never plaintext secrets), `oci_create_par` only issues read-only PARs capped at 24h, and `oci_get_instance_details` redacts `ssh_authorized_keys` and `user_data`.",
+].join("\n");
 
 export interface CreateOciMcpServerOptions extends RegisterOciToolsOptions {
   /** Override the MCP server name advertised during initialize (defaults to "oci-mcp-server"). */
   name?: string;
   /** Override the MCP server version advertised during initialize (defaults to package.json version). */
   version?: string;
+  /** Override the MCP server instructions sent to clients during initialize. */
+  instructions?: string;
+}
+
+export interface StartHttpServerOptions extends CreateOciMcpServerOptions {
+  /** Host/interface to bind (defaults to 127.0.0.1). */
+  host?: string;
+  /** Port to listen on (defaults to 3888; pass 0 for ephemeral port). */
+  port?: number;
+  /** HTTP endpoint path (defaults to "/mcp"). */
+  path?: string;
+  /** Optional static Bearer token (defaults to OCI_MCP_HTTP_AUTH_TOKEN). */
+  authToken?: string;
+  /** Optional list of allowed browser Origin headers (defaults to OCI_MCP_HTTP_ALLOWED_ORIGINS). */
+  allowedOrigins?: readonly string[];
+  /** Explicitly allow binding a non-loopback host without authToken (default false). */
+  allowInsecureRemote?: boolean;
 }
 
 export function readPackageVersion(): string {
@@ -43,12 +101,21 @@ export function readPackageVersion(): string {
 }
 
 export function createOciMcpServer(options: CreateOciMcpServerOptions = {}): McpServer {
-  const server = new McpServer({
-    name: options.name ?? "oci-mcp-server",
-    version: options.version ?? readPackageVersion(),
-  });
+  const server = new McpServer(
+    {
+      name: options.name ?? "oci-mcp-server",
+      version: options.version ?? readPackageVersion(),
+    },
+    {
+      instructions: options.instructions ?? DEFAULT_SERVER_INSTRUCTIONS,
+    },
+  );
 
-  registerOciTools(server, options);
+  const getContext = createMemoizedContextAccessor(options);
+  const enabledToolsets = registerOciTools(server, { ...options, getContext });
+  registerOciPrompts(server, enabledToolsets);
+  registerOciResources(server, getContext, enabledToolsets);
+
   return server;
 }
 
@@ -58,15 +125,22 @@ export async function startStdioServer(
   const server = createOciMcpServer(options);
   const transport = new StdioServerTransport();
   await server.connect(transport);
-
-  const shutdown = () => {
-    void server.close().finally(() => {
-      process.exit(0);
-    });
-  };
-
-  process.once("SIGINT", shutdown);
-  process.once("SIGTERM", shutdown);
-
   return server;
+}
+
+export async function startHttpServer(
+  options: StartHttpServerOptions = {},
+): Promise<RunningHttpServer> {
+  const version = options.version ?? readPackageVersion();
+  const sharedGetContext = createMemoizedContextAccessor(options);
+  return startStreamableHttpServer({
+    host: options.host,
+    port: options.port,
+    path: options.path,
+    authToken: options.authToken,
+    allowedOrigins: options.allowedOrigins,
+    allowInsecureRemote: options.allowInsecureRemote,
+    version,
+    createServer: () => createOciMcpServer({ ...options, version, getContext: sharedGetContext }),
+  });
 }

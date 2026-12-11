@@ -38,7 +38,7 @@
     }
   },
   "bin": {
-    "oci-mcp-server": "./dist/cli.js"
+    "oci-mcp-server": "dist/cli.js"
   },
   "files": [
     "dist",
@@ -47,24 +47,33 @@
     "CHANGELOG.md"
   ],
   "publishConfig": {
-    "access": "public",
-    "provenance": true
+    "access": "public"
   },
   "scripts": {
-    "clean": "node --input-type=module -e \"import fs from 'node:fs'; fs.rmSync('dist', { recursive: true, force: true });\"",
+    "clean": "node --input-type=module -e \"import fs from 'node:fs'; fs.rmSync('dist', { recursive: true, force: true }); fs.rmSync('.test-dist', { recursive: true, force: true });\"",
     "build": "tsc -p tsconfig.json",
-    "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "tsc -p tsconfig.json && node --test test/oci-mcp-server.test.mjs",
+    "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.test.json --noEmit",
+    "test": "tsc -p tsconfig.json && tsc -p tsconfig.test.json && node --test .test-dist/auth.test.js .test-dist/oci-mcp-server.test.js .test-dist/tools-and-logic.test.js",
     "start": "node ./dist/cli.js",
     "prepack": "node --input-type=module -e \"import fs from 'node:fs'; fs.rmSync('dist', { recursive: true, force: true });\" && tsc -p tsconfig.json"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.12.0",
+    "oci-artifacts": "^2.100.0",
     "oci-common": "^2.100.0",
+    "oci-containerengine": "^2.100.0",
     "oci-core": "^2.100.0",
+    "oci-database": "^2.100.0",
+    "oci-dns": "^2.100.0",
     "oci-identity": "^2.100.0",
+    "oci-keymanagement": "^2.100.0",
     "oci-limits": "^2.100.0",
+    "oci-loadbalancer": "^2.100.0",
+    "oci-monitoring": "^2.100.0",
+    "oci-networkloadbalancer": "^2.100.0",
     "oci-objectstorage": "^2.100.0",
+    "oci-resourcesearch": "^2.100.0",
+    "oci-usageapi": "^2.100.0",
     "oci-vault": "^2.100.0",
     "zod": "^4.6.6"
   },
