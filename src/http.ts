@@ -41,6 +41,28 @@ function isJsonContentType(header: string | undefined): boolean {
   return /^application\/json(?:\s*;|$)/i.test(header.trim());
 }
 
+/**
+ * Polyfills `req.rawHeaders` as a flat string[] when running on older runtimes
+ * (such as Deno 2.2's `node:http` compatibility layer) where `IncomingMessage.rawHeaders`
+ * is missing or non-Array, which `@hono/node-server` inside the MCP SDK expects.
+ */
+function ensureRawHeaders(req: IncomingMessage): void {
+  if (Array.isArray(req.rawHeaders)) return;
+  const rawHeaders: string[] = [];
+  for (const [key, value] of Object.entries(req.headers)) {
+    if (Array.isArray(value)) {
+      for (const item of value) rawHeaders.push(key, item);
+    } else if (typeof value === "string") {
+      rawHeaders.push(key, value);
+    }
+  }
+  Object.defineProperty(req, "rawHeaders", {
+    value: rawHeaders,
+    configurable: true,
+    writable: true,
+  });
+}
+
 function readJsonBody(
   req: IncomingMessage,
   maxBytes: number,
@@ -247,6 +269,7 @@ export async function startStreamableHttpServer(
         void mcpServer.close().catch(() => {});
       });
 
+      ensureRawHeaders(req);
       await mcpServer.connect(transport);
       await transport.handleRequest(req, res, parsedBody);
     } catch (err) {
